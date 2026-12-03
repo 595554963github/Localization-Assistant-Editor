@@ -399,7 +399,7 @@ class HexEditor(PyHexEdit):
         painter.setClipRegion(oldClip)
 
 APP_NAME = "汉化辅助编辑器"
-APP_VERSION = "1.0 Qt版"
+APP_VERSION = "Qt版"
 
 
 def get_config_file_path():
@@ -495,6 +495,45 @@ def is_basic_english(text):
     return False
 
 
+def normalize_encoding(encoding):
+    if not encoding:
+        return 'utf-8'
+    name = encoding.strip().lower().replace('_', '-')
+    aliases = {
+        'latin-1': 'iso-8859-1',
+        'latin1': 'iso-8859-1',
+        'l1': 'iso-8859-1',
+        'iso8859-1': 'iso-8859-1',
+        'sjis': 'shift_jis',
+        'shift-jis': 'shift_jis',
+        'gb2312': 'gb2312',
+        'cp936': 'gbk',
+        'unicode': 'utf-16le',
+    }
+    return aliases.get(name, name)
+
+
+def is_likely_localized_text(text):
+    if not text or len(text) < 2:
+        return False
+    control = sum(1 for c in text if ord(c) < 32 and c not in '\t')
+    if control / len(text) > 0.1:
+        return False
+    readable = sum(1 for c in text if c.isprintable() or c in '\t\n\r')
+    if readable / len(text) < 0.85:
+        return False
+    letters = sum(1 for c in text if c.isalpha())
+    if letters < len(text) * 0.3:
+        return False
+    if '\ufffd' in text:
+        return False
+    if any(0xE000 <= ord(c) <= 0xF8FF for c in text):
+        return False
+    if re.match(r'^[0-9A-Fa-f]{8,}$', text):
+        return False
+    return True
+
+
 def bytes_to_hex(byte_data):
     return ' '.join([f"{b:02X}" for b in byte_data])
 
@@ -528,11 +567,9 @@ class BinaryEditorQt(QMainWindow):
         self.pending_changes = False
         self.find_matches = []
         self.current_match_index = -1
-
         self.encoding_options = [
-            'utf-8', 'gbk', 'utf-16le', 'utf-16be',
-            'shift_jis', 'euc-jp', 'big5', 'gb2312',
-            'iso-8859-1', 'utf-7', 'ascii', 'latin1'
+            'utf-8', 'gbk', 'gb2312', 'big5', 'shift_jis',
+            'cp932', 'euc-jp', 'utf-16le', 'utf-16be', 'ascii'
         ]
 
         self.scan_mode_options = ['ansi', 'unicode_le', 'unicode_be']
@@ -588,7 +625,6 @@ class BinaryEditorQt(QMainWindow):
         self.scan_mode_combo = QComboBox()
         self.scan_mode_combo.addItems(['ansi', 'unicode_le', 'unicode_be'])
         self.scan_mode_combo.setCurrentText(self.config.get("scan_mode", "ansi"))
-        self.scan_mode_combo.currentIndexChanged.connect(self.on_scan_mode_changed)
         toolbar.addWidget(self.scan_mode_combo)
 
         toolbar.addSeparator()
@@ -790,6 +826,7 @@ class BinaryEditorQt(QMainWindow):
             self.string_tree.clear()
             self.find_matches = []
             self.current_match_index = -1
+            self.pending_changes = False
 
             self.save_ui_state()
 
@@ -820,7 +857,7 @@ class BinaryEditorQt(QMainWindow):
                         self.scan_mode_combo.setCurrentText(scan_mode)
 
                         if scan_mode == "ansi":
-                            encoding = mapping_data.get('encoding', 'utf-8')
+                            encoding = normalize_encoding(mapping_data.get('encoding', 'utf-8'))
                             index = self.encoding_combo.findText(encoding)
                             if index >= 0:
                                 self.encoding_combo.setCurrentIndex(index)
@@ -933,7 +970,7 @@ class BinaryEditorQt(QMainWindow):
 
     def get_encoding_for_scan_mode(self, scan_mode):
         if scan_mode == "ansi":
-            return self.encoding_combo.currentText()
+            return normalize_encoding(self.encoding_combo.currentText())
         elif scan_mode == "unicode_le":
             return "utf-16le"
         elif scan_mode == "unicode_be":
@@ -987,6 +1024,11 @@ class BinaryEditorQt(QMainWindow):
         self.string_tree.clear()
 
         for i, string_data in enumerate(mapping_data['strings']):
+            try:
+                raw_bytes = (bytes.fromhex(string_data['bytes_hex'].replace(' ', ''))
+                             if string_data.get('bytes_hex') else b'')
+            except (ValueError, AttributeError):
+                raw_bytes = b''
             entry = StringEntry(
                 id=string_data['id'],
                 address=string_data['address'],
@@ -994,8 +1036,8 @@ class BinaryEditorQt(QMainWindow):
                 text=string_data['original_text'],
                 original_text=string_data['original_text'],
                 translated_text=string_data.get('translated_text', ''),
-                bytes_data=bytes.fromhex(string_data['bytes_hex'].replace(' ', '')) if string_data.get('bytes_hex') else b'',
-                encoding=string_data.get('encoding', 'unknown')
+                bytes_data=raw_bytes,
+                encoding=normalize_encoding(string_data.get('encoding', 'unknown'))
             )
             self.string_entries.append(entry)
             self.all_string_entries.append(entry)
@@ -1064,11 +1106,11 @@ class BinaryEditorQt(QMainWindow):
         begin, end = self.hex_editor.getSelection()
         if begin is None or end is None:
             return
-        selected_data = self.file_data[begin:end]
+        selected_data = self.file_data[begin:end + 1]
         hex_str = ' '.join(f'{b:02X}' for b in selected_data)
         clipboard = QApplication.clipboard()
         clipboard.setText(hex_str)
-        self.update_status(f"已复制{end - begin}字节为十六进制")
+        self.update_status(f"已复制{end - begin + 1}字节为十六进制")
 
     @staticmethod
     def _looks_like_dot_separated(text):
@@ -1094,8 +1136,8 @@ class BinaryEditorQt(QMainWindow):
         begin, end = self.hex_editor.getSelection()
         if begin is None or end is None:
             return
-        selected_data = self.file_data[begin:end]
-        length = end - begin
+        selected_data = self.file_data[begin:end + 1]
+        length = end - begin + 1
         if length % 2 != 0:
             QMessageBox.warning(self, "非法复制", "您正在进行非法操作,无法粘贴,请重试\nUTF-16文本必须是偶数个字节")
             return
@@ -1108,7 +1150,7 @@ class BinaryEditorQt(QMainWindow):
         converted = self.convert_utf16_exe_text(ascii_str, force=True)
         clipboard = QApplication.clipboard()
         clipboard.setText(converted)
-        self.update_status(f"已复制 {end - begin} 字节并转换为UTF16文本")
+        self.update_status(f"已复制 {end - begin + 1} 字节并转换为UTF16文本")
 
     def convert_selection_to_space(self):
         begin, end = self.hex_editor.getSelection()
@@ -1203,11 +1245,11 @@ class BinaryEditorQt(QMainWindow):
         begin, end = self.hex_editor.getSelection()
         if begin is None or end is None:
             return
-        selected_data = self.file_data[begin:end]
+        selected_data = self.file_data[begin:end + 1]
         ascii_str = ''.join(chr(b) if 32 <= b <= 126 else '.' for b in selected_data)
         clipboard = QApplication.clipboard()
         clipboard.setText(ascii_str)
-        self.update_status(f"已复制{end - begin}字节为ASCII")
+        self.update_status(f"已复制{end - begin + 1}字节为ASCII")
 
     def save_history_state(self):
         if self.history_index < len(self.history) - 1:
@@ -1245,12 +1287,7 @@ class BinaryEditorQt(QMainWindow):
     def _replace_at_position(self, pos, find_bytes, replace_bytes, encoding):
         original_length = len(find_bytes)
         replace_length = len(replace_bytes)
-        
-        if encoding.lower() in ['utf-16le', 'utf-16be'] and (original_length - replace_length) % 2 != 0:
-            padding_length = original_length - replace_length
-            if padding_length % 2 != 0:
-                padding_length += 1
-        
+
         if replace_length > original_length:
             excess_bytes = replace_length - original_length
             is_utf16 = encoding.lower() in ['utf-16le', 'utf-16be']
@@ -1280,22 +1317,29 @@ class BinaryEditorQt(QMainWindow):
         self.settings.setValue("geometry", self.saveGeometry())
 
     def on_encoding_changed(self, index=None):
-        self.config["encoding"] = self.encoding_combo.currentText()
+        enc = normalize_encoding(self.encoding_combo.currentText())
+        self.config["encoding"] = enc
         save_config(self.config)
-        self.update_status(f"编码: {self.encoding_combo.currentText()}")
+        self.update_status(f"编码: {enc}（如已扫描过，请重新扫描字符串以按此编码解析）")
 
     def scan_strings(self):
         if not self.file_data:
             QMessageBox.warning(self, "警告", "请先打开文件")
             return
-
-        mode = self.current_scan_mode or "ansi"
+        mode = self.scan_mode_combo.currentText()
+        self.current_scan_mode = mode
         encoding = self.encoding_combo.currentText()
         mapping_data = self.load_mapping_from_file(mode)
         if mapping_data and mapping_data.get('strings'):
-            self.load_strings_from_mapping(mapping_data)
-            self.update_status(f"已从本地映射加载{len(self.string_entries)}个字符串")
-            return
+            map_enc = normalize_encoding(mapping_data.get('encoding', ''))
+            if mode == 'ansi' and map_enc and map_enc not in ('unknown',) and map_enc != normalize_encoding(encoding):
+                self.update_status(
+                    f"映射到编码为{map_enc},与当前{encoding}不符，已忽略并重新扫描"
+                )
+            else:
+                self.load_strings_from_mapping(mapping_data)
+                self.update_status(f"已从本地映射加载{len(self.string_entries)}个字符串")
+                return
 
         progress = QProgressDialog("正在扫描字符串...", "取消", 0, 100, self)
         progress.setWindowModality(Qt.WindowModal)
@@ -1304,7 +1348,7 @@ class BinaryEditorQt(QMainWindow):
         QApplication.processEvents()
 
         if mode == "ansi":
-            segments = self.find_ansi_strings()
+            segments = self.find_ansi_strings(encoding)
         elif mode == "unicode_le":
             segments = self.find_unicode_strings("le")
         else:
@@ -1322,11 +1366,27 @@ class BinaryEditorQt(QMainWindow):
 
         self.update_status(f"扫描完成,找到{len(segments)}个字符串")
 
-    def find_ansi_strings(self, min_length=3):
+    def find_ansi_strings(self, encoding=None, min_length=3):
+        """按指定编码扫描单字节/多字节字符串。
+
+        关键修复：原来的实现无条件用 ascii 解码，工具栏选的编码完全不起作用；
+        而且写死的 ascii 会让后续中文翻译被 encode 成 '?'。现在真正使用所选编码。
+        """
         segments = []
         data_length = len(self.file_data)
         delimiters = {0x00, 0x09, 0x0A, 0x0D}
         current_pos = 0
+        if not encoding:
+            encoding = self.encoding_combo.currentText()
+        encoding = normalize_encoding(encoding)
+        if encoding in ('iso-8859-1', 'latin1'):
+            QMessageBox.warning(
+                self, "编码不受支持",
+                "Latin-1/ISO-8859-1是单字节编码,无法表示汉字,已从选项中移除。\n"
+                "请改用GBK/UTF-8/CP932等编码重新扫描。"
+            )
+            return segments
+        is_single_byte = encoding == 'ascii'
 
         while current_pos < data_length:
             while current_pos < data_length and self.file_data[current_pos] in delimiters:
@@ -1343,32 +1403,31 @@ class BinaryEditorQt(QMainWindow):
 
             if len(segment_bytes) >= min_length:
                 try:
-                    text = segment_bytes.decode('ascii')
-                    if is_basic_english(text):
-                        if len(text) > 1000:
-                            continue
-                        hex_chars = sum(1 for c in text if c in '0123456789ABCDEFabcdef')
-                        if hex_chars / len(text) > 0.7:
-                            continue
-                        letters = sum(1 for c in text if c.isalpha())
-                        letter_ratio = letters / len(text) if len(text) > 0 else 0
-                        if letter_ratio < 0.3:
-                            continue
-                        vowels = set('aeiouAEIOU')
-                        vowel_count = sum(1 for c in text if c in vowels)
-                        if vowel_count == 0 and len(text) > 8:
-                            continue
+                    text = segment_bytes.decode(encoding, errors='strict')
+                except (UnicodeDecodeError, LookupError):
+                    continue
 
-                        segments.append({
-                            "start": segment_start,
-                            "end": current_pos - 1,
-                            "length": len(segment_bytes),
-                            "text": text,
-                            "bytes": segment_bytes,
-                            "encoding": "ascii"
-                        })
-                except:
-                    pass
+                if not text or len(text) > 1000:
+                    continue
+
+                if is_single_byte:
+                    if not is_basic_english(text):
+                        continue
+                    hex_chars = sum(1 for c in text if c in '0123456789ABCDEFabcdef')
+                    if hex_chars / len(text) > 0.7:
+                        continue
+                else:
+                    if not is_likely_localized_text(text):
+                        continue
+
+                segments.append({
+                    "start": segment_start,
+                    "end": current_pos - 1,
+                    "length": len(segment_bytes),
+                    "text": text,
+                    "bytes": segment_bytes,
+                    "encoding": encoding
+                })
 
         return segments
 
@@ -1550,36 +1609,52 @@ class BinaryEditorQt(QMainWindow):
             item.setText(3, display_text)
 
         if new_text:
-            encoding = entry.encoding
+            encoding = normalize_encoding(entry.encoding)
             try:
-                self.save_history_state()
-
-                if encoding in ('utf-16le', 'utf-16be'):
-                    new_bytes = new_text.encode(encoding)
-                else:
-                    new_bytes = new_text.encode(encoding, errors='replace')
-
-                if len(new_bytes) <= entry.length:
-                    self.file_data[entry.address:entry.address + len(new_bytes)] = new_bytes
-                else:
-                    entry.text = entry.original_text
-                    entry.translated_text = ""
-                    item = self.string_tree.topLevelItem(self.current_string_index)
-                    if item:
-                        dt = entry.original_text
-                        item.setText(3, dt[:27] + "..." if len(dt) > 30 else dt)
-                    self.update_status(f"新内容比原内容多{len(new_bytes) - entry.length}字节,已拒绝")
-                    return
-
-                self.hex_editor.setData(self.file_data)
-                self.pending_changes = True
-
-            except Exception as e:
-                QMessageBox.warning(self, "编码错误", f"无法编码翻译文本:\n{str(e)}")
+                new_bytes = new_text.encode(encoding, errors='strict')
+            except UnicodeEncodeError as e:
+                self._revert_translation_display(entry)
+                QMessageBox.warning(
+                    self, "编码错误",
+                    f"当前条目编码为{encoding},无法表示你输入的文字（{e.reason}）。\n\n"
+                    f"单字节编码（如ASCII）最多只能表示256个字符，"
+                    f"装不下汉字。\n请改用GBK/UTF-8等编码重新扫描，"
+                    f"或改用「编辑修改」里的十六进制方式直接写入字节。"
+                )
                 return
+            except (LookupError, Exception) as e:
+                self._revert_translation_display(entry)
+                QMessageBox.warning(self, "编码错误", f"无法按{encoding}编码翻译文本:\n{str(e)}")
+                return
+
+            if len(new_bytes) > entry.length:
+                self._revert_translation_display(entry)
+                QMessageBox.warning(
+                    self, "长度超限",
+                    f"新内容{len(new_bytes)}字节,比原来的{entry.length}字节多 "
+                    f"{len(new_bytes) - entry.length}字节,为避免破坏后续数据已拒绝。\n"
+                    f"可以先用右键菜单「插入字节」在原字符串后面腾出空间,再重试。"
+                )
+                return
+
+            self.save_history_state()
+            padded = new_bytes + self.get_padding_bytes(entry.length - len(new_bytes), encoding)
+            self.file_data[entry.address:entry.address + entry.length] = padded
+
+            self.hex_editor.setData(self.file_data)
+            self.pending_changes = True
 
         self.save_current_mapping()
         self.update_status(f"已应用翻译(ID:{entry.id})")
+
+    def _revert_translation_display(self, entry):
+        entry.text = entry.original_text
+        entry.translated_text = ""
+        self.translated_text_edit.setPlainText("")
+        item = self.string_tree.topLevelItem(self.current_string_index)
+        if item:
+            dt = entry.original_text
+            item.setText(3, dt[:27] + "..." if len(dt) > 30 else dt)
 
     def prev_string(self):
         if self.string_entries:
@@ -1600,7 +1675,7 @@ class BinaryEditorQt(QMainWindow):
             QMessageBox.warning(self, "提示", "请先打开文件")
             return
         raw = bytes(self.file_data[begin:end])
-        encoding = self.config.get("find_encoding", "utf-8")
+        encoding = normalize_encoding(self.config.get("find_encoding", "utf-8"))
         prefill = None
         prefill_type = "十六进制"
         try:
@@ -1648,13 +1723,15 @@ class BinaryEditorQt(QMainWindow):
         
         type_layout.addWidget(QLabel("编码:"))
         encoding_combo = QComboBox()
-        encoding_combo.addItems(["utf-8", "gbk", "utf-16le", "utf-16be"])
+        encoding_combo.addItems(self.encoding_options)
         encoding_combo.setFixedWidth(120)
-        encoding_combo.setCurrentText(self.config.get("find_encoding", "utf-8"))
+        saved_find_enc = self.config.get("find_encoding", "utf-8")
+        idx = encoding_combo.findText(saved_find_enc)
+        encoding_combo.setCurrentIndex(idx if idx >= 0 else 0)
         type_layout.addWidget(encoding_combo)
         
         def on_encoding_changed():
-            self.config["find_encoding"] = encoding_combo.currentText()
+            self.config["find_encoding"] = normalize_encoding(encoding_combo.currentText())
             save_config(self.config)
         
         encoding_combo.currentTextChanged.connect(on_encoding_changed)
@@ -1700,7 +1777,7 @@ class BinaryEditorQt(QMainWindow):
                 search_text = find_input.toPlainText()
                 search_text = re.sub(r'[\n\r\t]', '', search_text).strip()
                 search_type = type_combo.currentText()
-                encoding = encoding_combo.currentText()
+                encoding = normalize_encoding(encoding_combo.currentText())
                 if search_type == "文本":
                     try:
                         match_len = len(search_text.encode(encoding))
@@ -1722,7 +1799,7 @@ class BinaryEditorQt(QMainWindow):
             search_text = find_input.toPlainText()
             search_text = re.sub(r'[\n\r\t]', '', search_text).strip()
             search_type = type_combo.currentText()
-            encoding = encoding_combo.currentText()
+            encoding = normalize_encoding(encoding_combo.currentText())
             
             if not search_text:
                 QMessageBox.warning(dialog, "提示", "请输入原始内容")
@@ -1783,7 +1860,7 @@ class BinaryEditorQt(QMainWindow):
             search_text = re.sub(r'[\n\r\t]', '', find_input.toPlainText()).strip()
             replace_text = re.sub(r'[\n\r\t]', '', replace_input.toPlainText()).strip()
             search_type = type_combo.currentText()
-            encoding = encoding_combo.currentText()
+            encoding = normalize_encoding(encoding_combo.currentText())
 
             if search_type == "文本":
                 try:
@@ -1842,7 +1919,7 @@ class BinaryEditorQt(QMainWindow):
             search_text = re.sub(r'[\n\r\t]', '', find_input.toPlainText()).strip()
             replace_text = re.sub(r'[\n\r\t]', '', replace_input.toPlainText()).strip()
             search_type = type_combo.currentText()
-            encoding = encoding_combo.currentText()
+            encoding = normalize_encoding(encoding_combo.currentText())
 
             if search_type == "文本":
                 try:
@@ -2088,7 +2165,7 @@ class BinaryEditorQt(QMainWindow):
                 cp932_str = gbk_bytes.decode('cp932', errors='ignore')
                 output_text.setPlainText(cp932_str)
             except Exception as e:
-                output_text.setPlainText(f"错误: {str(e)}")
+                output_text.setPlainText(f"错误:{str(e)}")
 
         def copy_result():
             result = output_text.toPlainText()
